@@ -80,17 +80,18 @@ inline void transform_points(const Sophus::SE3d& T, Vector3dVector& points) {
   std::transform(points.begin(), points.end(), points.begin(), [&](const auto& point) { return T * point; });
 }
 
+// Unsupported on c++ 17
+// requires requires(Functor f, Secondsd stamp) {
+//   { f(stamp) } -> std::same_as<Sophus::SE3d>;
+// }
 template <typename Functor>
-  requires requires(Functor f, Secondsd stamp) {
-    { f(stamp) } -> std::same_as<Sophus::SE3d>;
-  }
 std::tuple<Vector3dVector, Vector3dVector, Vector3dVector> preprocess_scan(const Vector3dVector& frame,
                                                                            const TimestampVector& timestamps,
                                                                            const Secondsd end_time,
                                                                            const Functor& relative_pose_at_time,
                                                                            const LIO::Config config) {
   // efficiency can potentially be improved using c++20 ranges
-  const std::vector<Eigen::Vector3d>& deskewed_frame = std::invoke([&]() {
+  const std::vector<Eigen::Vector3d>& deskewed_frame = [&]() {
     if (!config.deskew) {
       return frame;
     }
@@ -102,7 +103,7 @@ std::tuple<Vector3dVector, Vector3dVector, Vector3dVector> preprocess_scan(const
                      return pose * point;
                    });
     return deskewed_frame;
-  });
+  }();
   std::vector<Eigen::Vector3d> clipped_frame;
   clipped_frame.reserve(deskewed_frame.size());
   std::for_each(deskewed_frame.cbegin(), deskewed_frame.cend(), [&](const auto& point) {
@@ -182,11 +183,11 @@ LinearSystem build_orientation_linear_system(const Sophus::SE3d& current_pose,
     return J_ori;
   };
 
-  const auto& [H_ori, b_ori, chi_ori] = std::invoke([&]() {
+  const auto& [H_ori, b_ori, chi_ori] = [&]() {
     const Eigen::Vector3d residual = compute_acceleration_cost_residual(local_gravity_estimate, current_pose.so3());
     const Eigen::Matrix3_6d J_ori = calculate_acceleration_jacobian(current_pose.so3());
     return LinearSystem{J_ori.transpose() * J_ori, J_ori.transpose() * residual, residual.squaredNorm()};
-  });
+  }();
 
   return {H_ori, b_ori, 0.5 * chi_ori};
 }
@@ -210,7 +211,7 @@ Sophus::SE3d icp(const Vector3dVector& frame,
       throw std::runtime_error("Number of correspondences are 0.");
     }
 
-    const auto& [H, b, chi] = std::invoke([&]() -> LinearSystem {
+    const auto& [H, b, chi] = [&]() -> LinearSystem {
       if (beta >= 0) {
         const auto& [H_icp, b_icp, chi_icp] = build_icp_linear_system(current_pose, correspondences);
         const auto& [H_ori, b_ori, chi_ori] =
@@ -219,7 +220,7 @@ Sophus::SE3d icp(const Vector3dVector& frame,
       } else {
         return build_icp_linear_system(current_pose, correspondences);
       }
-    });
+    }();
 
     const Eigen::Vector6d dx = H.ldlt().solve(-b);
     current_pose = Sophus::SE3d::exp(dx) * current_pose;
@@ -378,7 +379,7 @@ void LIO::add_imu_measurement(const Sophus::SE3d& extrinsic_imu2base, const ImuC
   const Eigen::Vector3d& lever_arm = -1 * extrinsic_imu2base.translation();
   const Secondsd dt = raw_imu.time - _last_real_imu_time;
 
-  const Eigen::Vector3d angular_acceleration = std::invoke([&]() -> Eigen::Vector3d {
+  const Eigen::Vector3d angular_acceleration = [&]() -> Eigen::Vector3d {
     if (std::chrono::abs(dt) < Secondsd(1.0 / 5000.0)) {
       // if dt is less than the equivalent of a 5000 Hz imu, assuming zero ang accel,
       // causes numerical issues otherwise
@@ -394,7 +395,7 @@ void LIO::add_imu_measurement(const Sophus::SE3d& extrinsic_imu2base, const ImuC
           (base_imu.angular_velocity - _last_real_base_imu_ang_vel) / dt.count();
       return angular_acceleration;
     }
-  });
+  }();
 
   base_imu.acceleration = extrinsic_rotation * raw_imu.acceleration + angular_acceleration.cross(lever_arm) +
                           base_imu.angular_velocity.cross(base_imu.angular_velocity.cross(lever_arm));
@@ -425,7 +426,7 @@ Vector3dVector LIO::register_scan(const Vector3dVector& scan, const TimestampVec
                                 " seconds delta to previous scan.");
   }
 
-  const auto& [avg_body_accel, avg_ang_vel] = std::invoke([&]() -> std::pair<Eigen::Vector3d, Eigen::Vector3d> {
+  const auto& [avg_body_accel, avg_ang_vel] = [&]() -> std::pair<Eigen::Vector3d, Eigen::Vector3d> {
     if (config.initialization_phase && !_initialized) {
       // assume static and
       initialize(current_lidar_time);
@@ -442,7 +443,7 @@ Vector3dVector LIO::register_scan(const Vector3dVector& scan, const TimestampVec
                    "should report an issue.";
     }
     return {avg_body_accel, avg_ang_vel};
-  });
+  }();
 
   // compute relative motion using controls
   auto relative_pose_at_time = [&](const Secondsd time) -> Sophus::SE3d {

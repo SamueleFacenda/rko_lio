@@ -44,7 +44,7 @@ target_link_libraries(
   PRIVATE TBB::tbb
   PUBLIC bonxai_core Sophus::Sophus Eigen3::Eigen)
 
-target_compile_features(rko_lio.core PUBLIC cxx_std_20)
+target_compile_features(rko_lio.core PUBLIC cxx_std_17)
 
 set_target_properties(rko_lio.core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
