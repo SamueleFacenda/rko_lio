@@ -493,6 +493,7 @@ Vector3dVector LIO::register_scan(const Vector3dVector& scan, const TimestampVec
 
   poses_with_timestamps.emplace_back(lidar_state.time, lidar_state.pose);
 
+  // return downsampled_frame;
   return deskewed_frame;
 }
 

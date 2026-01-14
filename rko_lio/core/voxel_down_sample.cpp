@@ -24,18 +24,9 @@
 #include "voxel_down_sample.hpp"
 #include <Eigen/Core>
 #include <algorithm>
+#include <bonxai/bonxai.hpp>
 #include <sophus/se3.hpp>
-#include <unordered_map>
 #include <vector>
-
-namespace {
-using Voxel = Eigen::Vector3i;
-
-inline Voxel PointToVoxel(const Eigen::Vector3d& point, const double voxel_size) {
-  return {static_cast<int>(std::floor(point.x() / voxel_size)), static_cast<int>(std::floor(point.y() / voxel_size)),
-          static_cast<int>(std::floor(point.z() / voxel_size))};
-}
-} // namespace
 
 namespace rko_lio::core {
 // if you need even better runtime-performance, consider using Luca Lobefaro's version of one cycle downsampling here:
@@ -43,18 +34,25 @@ namespace rko_lio::core {
 // although it does lead to worse odometry performance in certain situations
 
 std::vector<Eigen::Vector3d> voxel_down_sample(const std::vector<Eigen::Vector3d>& frame, const double voxel_size) {
-  std::unordered_map<Voxel, Eigen::Vector3d> grid;
-  grid.reserve(frame.size());
-  std::for_each(frame.cbegin(), frame.cend(), [&](const auto& point) {
-    const auto voxel = PointToVoxel(point, voxel_size);
-    if (grid.find(voxel) == grid.end()) {
-      grid.insert({voxel, point});
-    }
-  });
+  // Create a Bonxai VoxelGrid with the specified resolution
+  Bonxai::BinaryVoxelGrid grid(voxel_size);
+  auto accessor = grid.createAccessor();
+
+  // Insert points into the grid - Bonxai handles the spatial hashing
+  for (const auto& point : frame) {
+    accessor.setCellOn(grid.posToCoord(point));
+  }
+
+  // Extract downsampled points
   std::vector<Eigen::Vector3d> frame_dowsampled;
-  frame_dowsampled.reserve(grid.size());
-  std::for_each(grid.cbegin(), grid.cend(),
-                [&](const auto& voxel_and_point) { frame_dowsampled.emplace_back(voxel_and_point.second); });
+  frame_dowsampled.reserve(grid.activeCellsCount());
+
+  grid.forEachCell([&](const Bonxai::EmptyVoxel&, const Bonxai::CoordT& coord) {
+    // Convert grid index back to world position (center of the voxel)
+    Bonxai::Point3D center = grid.coordToPos(coord);
+    frame_dowsampled.push_back(Bonxai::ConvertPoint<Eigen::Vector3d>(center));
+  });
+
   return frame_dowsampled;
 }
 
