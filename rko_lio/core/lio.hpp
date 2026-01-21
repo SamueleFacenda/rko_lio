@@ -21,13 +21,6 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-
-/**
- * @file lio.hpp
- * Core LIO class and utilities for RKO-LIO.
- */
-
-#pragma once
 #include "sparse_voxel_grid.hpp"
 #include "util.hpp"
 #include <optional>
@@ -123,6 +116,14 @@ public:
     /** Max distance for correspondences (m). */
     double max_correspondance_distance = 0.5;
 
+    /**
+     * Extend voxel-neighborhood search during correspondence lookup.
+     * When enabled, the voxel search radius is inferred as:
+     *   radius_vox = ceil(max_correspondance_distance / voxel_size)
+     * (clamped to at least 1)
+     */
+    bool extended_correspondence_search = false;
+
     /** Thread count for data association (0 = automatic). */
     int max_num_threads = 0;
 
@@ -137,6 +138,9 @@ public:
 
     /** Minimum weight for orientation regularization. */
     double min_beta = 200;
+
+    /** Disable motion prediction, always use identity as initial guess. */
+    bool disable_motion_prediction = false;
   };
 
   /** Configuration parameters. */

@@ -43,7 +43,10 @@ using TimestampVector = std::vector<Secondsd>;
 // constants and util funcs
 constexpr double square(double x) { return x * x; }
 constexpr double GRAVITY_MAG = 9.8107;
-inline Eigen::Vector3d gravity() { return {0, 0, -GRAVITY_MAG}; }
+
+// This project uses the Applanix vehicle frame convention: X forward, Y right, Z down.
+// Therefore gravity points along +Z in the world/base frame.
+inline Eigen::Vector3d gravity() { return {0, 0, GRAVITY_MAG}; }
 
 // data structs
 struct State {

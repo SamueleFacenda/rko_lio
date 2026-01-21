@@ -36,6 +36,7 @@
 #include <tbb/task_arena.h>
 // stl
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <iostream>
 #include <numeric>
@@ -56,12 +57,23 @@ Correspondences data_association(const Sophus::SE3d& pose,
   using points_iterator = std::vector<Eigen::Vector3d>::const_iterator;
   Correspondences correspondences;
   correspondences.reserve(points.size());
+
+  const int search_radius_voxels = [&]() {
+    if (!config.extended_correspondence_search) {
+      return 1;
+    }
+    const double denom = std::max(config.voxel_size, 1e-12);
+    const int r = static_cast<int>(std::ceil(config.max_correspondance_distance / denom));
+    return std::max(1, r);
+  }();
+
   tbb::parallel_for(tbb::blocked_range<points_iterator>{points.cbegin(), points.cend()},
                     [&](const tbb::blocked_range<points_iterator>& r) {
                       std::for_each(r.begin(), r.end(), [&](const auto& point) {
                         // TODO: left jacobian means we can reduce some compute here
                         // transform the source point here and get the corresponding map point
-                        const auto& [closest_neighbor, distance] = voxel_map.GetClosestNeighbor(pose * point);
+                        const auto& [closest_neighbor, distance] =
+                            voxel_map.GetClosestNeighbor(pose * point, search_radius_voxels);
                         if (distance < config.max_correspondance_distance) {
                           correspondences.emplace_back(point, closest_neighbor);
                         }
@@ -196,7 +208,8 @@ Sophus::SE3d icp(const Vector3dVector& frame,
                  const SparseVoxelGrid& voxel_map,
                  const Sophus::SE3d& initial_guess,
                  const LIO::Config& config,
-                 const std::optional<AccelInfo>& optional_accel_info) {
+                 const std::optional<AccelInfo>& optional_accel_info,
+                 const size_t frame_index) {
   // in case config disables it, or we don't have valid IMU information for this icp loop, beta is -1
   const double beta = (config.min_beta > 0 && optional_accel_info.has_value())
                           ? (config.min_beta * (1 + optional_accel_info->accel_mag_variance))
@@ -208,6 +221,12 @@ Sophus::SE3d icp(const Vector3dVector& frame,
 
     const Correspondences& correspondences = data_association(current_pose, frame, voxel_map, config);
     if (correspondences.empty()) {
+      std::cerr << "[DEBUG] ICP correspondences=0 at iter=" << i
+                << " frame=" << frame_index
+                << " max_corr_dist=" << config.max_correspondance_distance
+                << " keypoints=" << frame.size()
+                << " map_empty=" << voxel_map.Empty()
+                << "\n";
       throw std::runtime_error("Number of correspondences are 0.");
     }
 
@@ -236,9 +255,10 @@ Sophus::SE3d icp(const Vector3dVector& frame,
 }
 
 inline Sophus::SO3d align_accel_to_z_world(const Eigen::Vector3d& accel) {
-  //  unobservable in the gravity direction, and the z in R.log() will always be 0
-  const Eigen::Vector3d z_world = {0.0, 0.0, 1.0};
-  const Eigen::Quaterniond quat_accel = Eigen::Quaterniond::FromTwoVectors(accel, z_world);
+  // Align measured specific force to the world "up" direction.
+  // With Applanix convention (Z down), world up is -Z.
+  const Eigen::Vector3d up_world = {0.0, 0.0, -1.0};
+  const Eigen::Quaterniond quat_accel = Eigen::Quaterniond::FromTwoVectors(accel, up_world);
   return Sophus::SO3d(quat_accel);
 }
 } // namespace
@@ -345,6 +365,7 @@ void LIO::add_imu_measurement(const ImuControl& base_imu) {
   }
 
   const Eigen::Vector3d unbiased_ang_vel = base_imu.angular_velocity - imu_bias.gyroscope;
+
   const Eigen::Vector3d unbiased_accel = base_imu.acceleration - imu_bias.accelerometer;
 
   _imu_local_rotation = _imu_local_rotation * Sophus::SO3d::exp(unbiased_ang_vel * dt);
@@ -375,6 +396,7 @@ void LIO::add_imu_measurement(const Sophus::SE3d& extrinsic_imu2base, const ImuC
   ImuControl base_imu = raw_imu;
   const Sophus::SO3d& extrinsic_rotation = extrinsic_imu2base.so3();
   base_imu.angular_velocity = extrinsic_rotation * raw_imu.angular_velocity;
+
 
   const Eigen::Vector3d& lever_arm = -1 * extrinsic_imu2base.translation();
   const Secondsd dt = raw_imu.time - _last_real_imu_time;
@@ -447,6 +469,9 @@ Vector3dVector LIO::register_scan(const Vector3dVector& scan, const TimestampVec
 
   // compute relative motion using controls
   auto relative_pose_at_time = [&](const Secondsd time) -> Sophus::SE3d {
+    if (config.disable_motion_prediction) {
+      return Sophus::SE3d();  // identity transform (stationary)
+    }
     const double dt = (time - lidar_state.time).count();
     Eigen::Matrix<double, 6, 1> tau;
     tau.head<3>() = lidar_state.velocity * dt + (avg_body_accel * square(dt) / 2);
@@ -465,7 +490,7 @@ Vector3dVector LIO::register_scan(const Vector3dVector& scan, const TimestampVec
 
   if (!map.Empty()) {
     SCOPED_PROFILER("ICP");
-    const Sophus::SE3d optimized_pose = icp(keypoints, map, initial_guess, config, accel_filter_info);
+    const Sophus::SE3d optimized_pose = icp(keypoints, map, initial_guess, config, accel_filter_info, poses_with_timestamps.size());
 
     // estimate velocities and accelerations from the new pose
     const double dt = (current_lidar_time - lidar_state.time).count();
