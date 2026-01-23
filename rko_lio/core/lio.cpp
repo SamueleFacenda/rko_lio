@@ -273,15 +273,15 @@ namespace rko_lio::core {
 //          private
 // ==========================
 
-void LIO::initialize(const Secondsd lidar_time) {
-  if (interval_stats.imu_count == 0) {
+void LIO::initialize(const Secondsd lidar_time, const IntervalStats& stats) {
+  if (stats.imu_count == 0) {
     std::cerr << "[WARNING] Cannot initialize. No imu measurements received.\n";
     _initialized = true;
     return;
   }
 
-  const Eigen::Vector3d avg_accel = interval_stats.imu_acceleration_sum / interval_stats.imu_count;
-  const Eigen::Vector3d avg_gyro = interval_stats.angular_velocity_sum / interval_stats.imu_count;
+  const Eigen::Vector3d avg_accel = stats.imu_acceleration_sum / stats.imu_count;
+  const Eigen::Vector3d avg_gyro = stats.angular_velocity_sum / stats.imu_count;
 
   _imu_local_rotation = align_accel_to_z_world(avg_accel);
   _imu_local_rotation_time = lidar_time;
@@ -293,7 +293,7 @@ void LIO::initialize(const Secondsd lidar_time) {
   imu_bias.gyroscope = avg_gyro;
 
   _initialized = true;
-  std::cout << "LIO initialized using " << interval_stats.imu_count
+  std::cout << "LIO initialized using " << stats.imu_count
             << " IMU measurements. Estimated starting rotation [se(3)] is " << _imu_local_rotation.log().transpose()
             << ". Estimated accel bias: " << imu_bias.accelerometer.transpose()
             << ", gyro bias: " << imu_bias.gyroscope.transpose() << "\n";
@@ -376,6 +376,10 @@ void LIO::add_imu_measurement(const ImuControl& base_imu) {
 
   interval_stats.update(unbiased_ang_vel, unbiased_accel, compensated_accel);
 
+  if (config.initialization_phase && !_initialized) {
+    init_stats.update(unbiased_ang_vel, unbiased_accel, compensated_accel);
+  }
+
   _last_real_imu_time = base_imu.time;
   _last_real_base_imu_ang_vel = base_imu.angular_velocity;
 }
@@ -437,6 +441,18 @@ Vector3dVector LIO::register_scan(const Vector3dVector& scan, const TimestampVec
   if (lidar_state.time < EPSILON_TIME) {
     lidar_state.time = current_lidar_time;
     std::cout << "First LiDAR received, using as global frame.\n";
+
+    if (config.initialization_phase && !_initialized) {
+      init_start_lidar_time = current_lidar_time;
+      init_lidar_frames_received = 1;
+      init_stats.reset();
+
+      // Discard scans before initialization completes.
+      _imu_local_rotation_time = current_lidar_time;
+      interval_stats.reset();
+      return {};
+    }
+
     poses_with_timestamps.emplace_back(lidar_state.time, lidar_state.pose);
     return {};
   }
@@ -448,10 +464,60 @@ Vector3dVector LIO::register_scan(const Vector3dVector& scan, const TimestampVec
                                 " seconds delta to previous scan.");
   }
 
+  // If initialization is enabled, accumulate IMU statistics over a longer window before
+  // estimating biases and initial orientation. Assumes the platform is stationary.
+  const bool init_collecting = (config.initialization_phase && !_initialized);
+  if (init_collecting) {
+    if (init_lidar_frames_received == 0) {
+      init_start_lidar_time = lidar_state.time;
+      init_lidar_frames_received = 1;
+      init_stats.reset();
+    }
+    ++init_lidar_frames_received;
+
+    const bool ready = [&]() {
+      // Legacy behaviour: initialize from a single LiDAR interval.
+      if (config.initialization_time_s <= 0.0) {
+        return true;
+      }
+
+      if (config.lidar_rotation_frequency_hz > 0.0) {
+        const size_t target_frames = std::max<size_t>(
+            2, static_cast<size_t>(std::ceil(config.initialization_time_s * config.lidar_rotation_frequency_hz)));
+        return init_lidar_frames_received >= target_frames;
+      }
+
+      // Fallback: use elapsed LiDAR time if frequency is unknown.
+      return (current_lidar_time - init_start_lidar_time).count() >= config.initialization_time_s;
+    }();
+
+    if (ready) {
+      initialize(current_lidar_time, init_stats);
+      init_stats.reset();
+      init_lidar_frames_received = 0;
+      init_start_lidar_time = Secondsd{0.0};
+
+      // Discard everything before initialization, and treat this scan as the first mapping frame.
+      poses_with_timestamps.clear();
+      map.Clear();
+      lidar_state.velocity.setZero();
+      lidar_state.angular_velocity.setZero();
+      lidar_state.linear_acceleration.setZero();
+      mean_body_acceleration.setZero();
+      body_acceleration_covariance.setIdentity();
+      interval_stats.reset();
+    } else {
+      // Still collecting: discard this scan and reset the per-scan interval stats.
+      lidar_state.time = current_lidar_time;
+      _imu_local_rotation_time = current_lidar_time;
+      interval_stats.reset();
+      return {};
+    }
+  }
+
   const auto& [avg_body_accel, avg_ang_vel] = [&]() -> std::pair<Eigen::Vector3d, Eigen::Vector3d> {
     if (config.initialization_phase && !_initialized) {
-      // assume static and
-      initialize(current_lidar_time);
+      // Still collecting initialization data: assume stationary.
       return {Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
     }
     if (interval_stats.imu_count == 0) {
@@ -469,6 +535,9 @@ Vector3dVector LIO::register_scan(const Vector3dVector& scan, const TimestampVec
 
   // compute relative motion using controls
   auto relative_pose_at_time = [&](const Secondsd time) -> Sophus::SE3d {
+    if (config.initialization_phase && !_initialized) {
+      return Sophus::SE3d();  // stationary during initialization window
+    }
     if (config.disable_motion_prediction) {
       return Sophus::SE3d();  // identity transform (stationary)
     }
@@ -482,13 +551,15 @@ Vector3dVector LIO::register_scan(const Vector3dVector& scan, const TimestampVec
   const Sophus::SE3d initial_guess = lidar_state.pose * relative_pose_at_time(current_lidar_time);
 
   // body acceleration filter
-  const auto& accel_filter_info = get_accel_info(initial_guess.so3(), current_lidar_time);
+  const auto& accel_filter_info = (config.initialization_phase && !_initialized)
+                                      ? std::optional<AccelInfo>{}
+                                      : get_accel_info(initial_guess.so3(), current_lidar_time);
 
   // deskew + clip, and (double) down sample
   const auto& [deskewed_frame, downsampled_frame, keypoints] =
       preprocess_scan(scan, timestamps, current_lidar_time, relative_pose_at_time, config);
 
-  if (!map.Empty()) {
+  if (!map.Empty() && !(config.initialization_phase && !_initialized)) {
     SCOPED_PROFILER("ICP");
     const Sophus::SE3d optimized_pose = icp(keypoints, map, initial_guess, config, accel_filter_info, poses_with_timestamps.size());
 
@@ -514,7 +585,9 @@ Vector3dVector LIO::register_scan(const Vector3dVector& scan, const TimestampVec
   // reset imu averages
   interval_stats.reset();
 
-  map.Update(downsampled_frame, lidar_state.pose);
+  if (!(config.initialization_phase && !_initialized)) {
+    map.Update(downsampled_frame, lidar_state.pose);
+  }
 
   poses_with_timestamps.emplace_back(lidar_state.time, lidar_state.pose);
 

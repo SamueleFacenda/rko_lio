@@ -130,6 +130,17 @@ public:
     /** Enable initialization phase. */
     bool initialization_phase = false;
 
+    /**
+     * Stationary initialization duration (seconds).
+     * When > 0, initialization waits for approximately (init_time * lidar_rotation_frequency)
+     * LiDAR scans and uses all IMU samples accumulated over that period to estimate biases.
+     * When <= 0, falls back to the legacy behaviour (single LiDAR interval).
+     */
+    double initialization_time_s = 1.0;
+
+    /** LiDAR rotation frequency (Hz), used to convert initialization_time_s into a scan count. */
+    double lidar_rotation_frequency_hz = 20.0;
+
     /** Maximum expected jerk (m/s³). */
     double max_expected_jerk = 3;
 
@@ -163,6 +174,15 @@ public:
 
   /** IMU measurement statistics since last LiDAR frame. */
   IntervalStats interval_stats;
+
+  /** IMU measurement statistics accumulated during the initialization window. */
+  IntervalStats init_stats;
+
+  /** Initialization window start time (LiDAR time). */
+  Secondsd init_start_lidar_time = Secondsd{0.0};
+
+  /** Number of LiDAR scans received since initialization window start. */
+  size_t init_lidar_frames_received = 0;
 
   explicit LIO(const Config& config_)
       : config(config_), map(config_.voxel_size, config_.max_range, config_.max_points_per_voxel) {}
@@ -206,8 +226,9 @@ private:
   /**
    * Initialize internal odometry state using the given lidar timestamp.
    * @param lidar_time Current lidar timestamp.
+   * @param stats IMU statistics accumulated over the initialization window.
    */
-  void initialize(const Secondsd lidar_time);
+  void initialize(const Secondsd lidar_time, const IntervalStats& stats);
 
   /** get the convenience struct with accel mag variance and local gravity estimate. */
   std::optional<AccelInfo> get_accel_info(const Sophus::SO3d& rotation_estimate, const Secondsd& time);
